@@ -22,3 +22,23 @@ Leave `category` blank to use Education (27), or provide a supported category na
 Batch preparation scans only the selected directory (not its subdirectories) for `.mp4` files, sorts them by filename, and matches each filename to one CSV row. It validates metadata and reports both videos without metadata and metadata rows without a video. Preparation does not upload anything; it produces an ordered `PreparedBatch` for a later preview and confirmation step.
 
 `preview_batch()` formats the prepared videos for review. `upload_batch()` defaults to a dry run and never uploads in that mode. Real uploads require both `dry_run=False` and `confirm=True`; videos are then sent sequentially, with per-video successes and failures collected in the result. A failed video does not stop later videos, and this phase does not retry failures.
+
+## Command line
+
+Show a validated preview:
+
+```powershell
+python -m youtube_uploader preview --input videos --metadata metadata.csv
+```
+
+Simulate the upload workflow (the default):
+
+```powershell
+python -m youtube_uploader upload --input videos --metadata metadata.csv
+```
+
+To request real uploads, add `--execute`. The CLI displays the preview and requires you to type exactly `UPLOAD` before it starts:
+
+```powershell
+python -m youtube_uploader upload --input videos --metadata metadata.csv --execute
+```

@@ -8,7 +8,7 @@ import pytest
 from youtube_uploader import batch
 from youtube_uploader.history import UploadHistory, VideoHashError
 from youtube_uploader.metadata import VideoMetadata
-from youtube_uploader.uploader import VideoUploadFailedError
+from youtube_uploader.uploader import UploadRecoveryRequiredError, VideoUploadFailedError
 
 
 def make_csv(directory: Path, rows: list[str]) -> Path:
@@ -297,6 +297,30 @@ def test_unexpected_programming_error_propagates(
     records = repository.list_records()
     assert records[0].status == "uploading"
     assert len(records) == 1
+
+
+def test_recovery_required_error_leaves_history_uploading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    repository = UploadHistory(tmp_path / "history.db")
+    monkeypatch.setattr(
+        batch,
+        "upload_video",
+        Mock(side_effect=UploadRecoveryRequiredError("manual recovery required")),
+    )
+
+    with pytest.raises(UploadRecoveryRequiredError):
+        batch.upload_batch(
+            batch.PreparedBatch(prepared.video_paths[:1], prepared.metadata[:1]),
+            dry_run=False,
+            confirm=True,
+            history_repository=repository,
+        )
+
+    records = repository.list_records()
+    assert len(records) == 1
+    assert records[0].status == "uploading"
 
 
 def test_existing_pending_record_proceeds_with_upload(

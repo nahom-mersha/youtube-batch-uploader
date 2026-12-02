@@ -16,7 +16,9 @@ from .metadata import MetadataError, VideoMetadata, load_metadata, match_metadat
 from .uploader import (
     UploadResult,
     ResumableUploadInterruptedError,
+    UploadRecoveryRequiredError,
     UploadSessionState,
+    RetryPolicy,
     VideoUploadError,
     VideoUploadFailedError,
     upload_video,
@@ -151,6 +153,7 @@ def upload_batch(
     confirm: bool = False,
     progress_callback: ProgressCallback | None = None,
     history_repository: UploadHistory | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> BatchUploadResult:
     """Simulate by default, or upload each prepared video sequentially.
 
@@ -211,8 +214,13 @@ def upload_batch(
             )
 
         try:
-            result = upload_video(video_path, metadata, session_callback=persist_session)
-        except ResumableUploadInterruptedError:
+            result = upload_video(
+                video_path,
+                metadata,
+                session_callback=persist_session,
+                retry_policy=retry_policy,
+            )
+        except (ResumableUploadInterruptedError, UploadRecoveryRequiredError):
             raise
         except VideoUploadError as error:
             try:

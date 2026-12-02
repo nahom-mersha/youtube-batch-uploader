@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import errno
+import socket
+import ssl
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest, MediaFileUpload
+import httplib2
 
 from .auth import get_youtube_service
 from .history import UploadHistory, UploadHistoryRecord, calculate_video_hash
@@ -46,6 +51,10 @@ class UploadSessionPersistenceError(RuntimeError):
     """Raised when resumable state cannot be persisted safely."""
 
 
+class UploadRetryExhaustedError(ResumableUploadInterruptedError):
+    """Raised when temporary failures persist for all bounded attempts."""
+
+
 @dataclass(frozen=True)
 class UploadSessionState:
     """Serializable state needed to continue one resumable upload."""
@@ -59,6 +68,111 @@ class UploadSessionState:
 
 ProgressCallback = Callable[[float], None]
 SessionCallback = Callable[[UploadSessionState], None]
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounded exponential retry settings for an existing upload session."""
+
+    max_attempts: int = 3
+    initial_delay: float = 1.0
+    max_delay: float = 30.0
+    sleep: Callable[[float], None] = time.sleep
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        if self.initial_delay < 0 or self.max_delay < 0:
+            raise ValueError("Retry delays cannot be negative.")
+        if self.max_delay < self.initial_delay:
+            raise ValueError("max_delay cannot be less than initial_delay.")
+
+    def delay_for(self, attempt: int) -> float:
+        return min(self.max_delay, self.initial_delay * (2 ** max(0, attempt - 1)))
+
+
+def _http_error_reason(error: HttpError) -> str | None:
+    try:
+        payload = json.loads(error.content.decode("utf-8"))
+        details = payload.get("error", {}) if isinstance(payload, dict) else {}
+        errors = details.get("errors", []) if isinstance(details, dict) else []
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            reason = errors[0].get("reason")
+            return reason if isinstance(reason, str) else None
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _is_retryable_error(error: Exception) -> bool:
+    if isinstance(error, HttpError):
+        status = getattr(error.resp, "status", None)
+        if status in {429, 500, 502, 503, 504}:
+            return True
+        return status == 403 and _http_error_reason(error) in {
+            "userRateLimitExceeded",
+            "rateLimitExceeded",
+        }
+    if isinstance(error, (ConnectionError, TimeoutError, socket.timeout, ssl.SSLError, httplib2.HttpLib2Error)):
+        return True
+    if isinstance(error, OSError):
+        return errno.errorcode.get(error.errno) in {
+            "WSAETIMEDOUT",
+            "ETIMEDOUT",
+            "EPIPE",
+            "ECONNABORTED",
+            "ECONNREFUSED",
+            "ECONNRESET",
+        }
+    return False
+
+
+def _next_chunk_with_retries(
+    request: HttpRequest, retry_policy: RetryPolicy
+) -> tuple[Any, dict[str, object] | None]:
+    """Advance one resumable operation, retrying only a known session."""
+    for attempt in range(1, retry_policy.max_attempts + 1):
+        try:
+            result = request.next_chunk(num_retries=0)
+            # A successful query-and-send cycle has synchronized the client
+            # with the server; do not make the next ordinary chunk query again.
+            request._in_error_state = False
+            return result
+        except UploadSessionPersistenceError:
+            raise
+        except HttpError as error:
+            if getattr(error.resp, "status", None) == 404:
+                if not isinstance(request.resumable_uri, str) or not request.resumable_uri:
+                    raise VideoUploadFailedError("YouTube upload session could not be established.") from None
+                raise UploadRecoveryRequiredError(
+                    "Saved resumable upload session is expired or invalid; manual recovery is required."
+                ) from None
+            retryable = _is_retryable_error(error)
+            if not retryable:
+                raise VideoUploadFailedError("YouTube upload request was rejected.") from None
+            if not isinstance(request.resumable_uri, str) or not request.resumable_uri:
+                raise VideoUploadFailedError("YouTube upload failed.") from None
+            # HttpRequest marks transport failures itself, but HTTP responses
+            # such as 429/5xx are raised by _process_response without setting
+            # this flag.  Mark them explicitly so the next attempt asks the
+            # existing session for its acknowledged range before sending data.
+            request._in_error_state = True
+            if attempt == retry_policy.max_attempts:
+                raise UploadRetryExhaustedError(
+                    "Temporary YouTube upload failures persisted; the saved session remains recoverable."
+                ) from None
+            retry_policy.sleep(retry_policy.delay_for(attempt))
+        except Exception as error:
+            if not _is_retryable_error(error):
+                raise
+            if not isinstance(request.resumable_uri, str) or not request.resumable_uri:
+                raise VideoUploadFailedError("YouTube upload failed.") from None
+            if attempt == retry_policy.max_attempts:
+                raise UploadRetryExhaustedError(
+                    "Temporary YouTube upload failures persisted; the saved session remains recoverable."
+                ) from None
+            retry_policy.sleep(retry_policy.delay_for(attempt))
+    raise AssertionError("retry loop did not return or raise")
 
 
 def _session_state(path: Path, request: HttpRequest) -> UploadSessionState:
@@ -109,7 +223,14 @@ class _SessionInitializingTransport:
             and "location" in response
         ):
             self._request.resumable_uri = response["location"]
-            self._callback(_session_state(self._path, self._request))
+            try:
+                self._callback(_session_state(self._path, self._request))
+            except UploadSessionPersistenceError:
+                raise
+            except Exception:
+                raise UploadSessionPersistenceError(
+                    "Could not persist resumable upload state."
+                ) from None
             self._persisted = True
         return response, content
 
@@ -138,6 +259,7 @@ def upload_video(
     progress_callback: ProgressCallback | None = None,
     *,
     session_callback: SessionCallback | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> UploadResult:
     """Upload one video and return its YouTube ID and API response.
 
@@ -152,6 +274,7 @@ def upload_video(
 
     request: HttpRequest | None = None
     original_http: object | None = None
+    policy = retry_policy or RetryPolicy()
     try:
         media = MediaFileUpload(str(path), mimetype="video/*", resumable=True)
         request = get_youtube_service().videos().insert(
@@ -166,7 +289,7 @@ def upload_video(
             )
         response: dict[str, object] | None = None
         while response is None:
-            status, response = request.next_chunk()
+            status, response = _next_chunk_with_retries(request, policy)
             if session_callback is not None:
                 try:
                     session_callback(_session_state(path, request))
@@ -204,6 +327,7 @@ def resume_upload(
     progress_callback: ProgressCallback | None = None,
     session_callback: SessionCallback | None = None,
     history_repository: UploadHistory | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> UploadResult:
     """Resume a saved resumable session without starting a new upload."""
     if record.status != "uploading":
@@ -231,8 +355,9 @@ def resume_upload(
         request._in_error_state = True
         response: dict[str, object] | None = None
         first_status_check = True
+        policy = retry_policy or RetryPolicy()
         while response is None:
-            status, response = request.next_chunk()
+            status, response = _next_chunk_with_retries(request, policy)
             if first_status_check:
                 request._in_error_state = False
                 first_status_check = False
@@ -250,12 +375,6 @@ def resume_upload(
                 progress_callback(float(status.progress()))
     except (VideoUploadError, UploadSessionPersistenceError):
         raise
-    except HttpError as error:
-        if getattr(error.resp, "status", None) == 404:
-            raise UploadRecoveryRequiredError(
-                "Saved resumable upload session is expired or invalid; manual recovery is required."
-            ) from None
-        raise VideoUploadFailedError("Resumable YouTube upload recovery failed.") from None
     except Exception:
         raise VideoUploadFailedError("Resumable YouTube upload recovery failed.") from None
     video_id = response.get("id")

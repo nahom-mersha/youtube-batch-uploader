@@ -52,6 +52,163 @@ def test_upload_persists_session_state_after_each_chunk(
     assert states[0].request_json == '{"request": true}'
 
 
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_upload_retries_retryable_http_errors_on_same_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video contents")
+    request = Mock(resumable_uri="https://upload.example/session")
+    request._in_error_state = False
+    error_states: list[bool] = []
+
+    def next_chunk(*, num_retries: int = 0):
+        error_states.append(request._in_error_state)
+        if len(error_states) == 1:
+            raise HttpError(Mock(status=status), b"temporary")
+        request._in_error_state = False
+        return (None, {"id": "id"})
+
+    request.next_chunk.side_effect = next_chunk
+    service = Mock()
+    service.videos.return_value.insert.return_value = request
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
+    sleeps: list[float] = []
+
+    result = uploader.upload_video(
+        video,
+        VideoMetadata("clip.mp4", "Title", "Description"),
+        retry_policy=uploader.RetryPolicy(max_attempts=3, initial_delay=2, max_delay=3, sleep=sleeps.append),
+    )
+
+    assert result["video_id"] == "id"
+    assert request.next_chunk.call_count == 2
+    assert all(call.kwargs == {"num_retries": 0} for call in request.next_chunk.call_args_list)
+    assert error_states == [False, True]
+    assert sleeps == [2]
+
+
+def test_upload_retries_rate_limit_403_but_not_other_403(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video contents")
+    service = Mock()
+    request = Mock(resumable_uri="https://upload.example/session")
+    request.next_chunk.side_effect = [
+        HttpError(Mock(status=403), b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}'),
+        (None, {"id": "id"}),
+    ]
+    service.videos.return_value.insert.return_value = request
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
+    sleeps: list[float] = []
+
+    result = uploader.upload_video(
+        video,
+        VideoMetadata("clip.mp4", "Title", "Description"),
+        retry_policy=uploader.RetryPolicy(max_attempts=2, initial_delay=1, sleep=sleeps.append),
+    )
+    assert result["video_id"] == "id"
+    assert sleeps == [1]
+
+    request.next_chunk.reset_mock()
+    request.next_chunk.side_effect = [
+        HttpError(Mock(status=403), b'{"error":{"errors":[{"reason":"forbidden"}]}}'),
+    ]
+    with pytest.raises(uploader.VideoUploadFailedError):
+        uploader.upload_video(
+            video,
+            VideoMetadata("clip.mp4", "Title", "Description"),
+            retry_policy=uploader.RetryPolicy(max_attempts=3, sleep=sleeps.append),
+        )
+    assert request.next_chunk.call_count == 1
+    assert sleeps == [1]
+
+
+def test_upload_retries_network_interruption_on_existing_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video contents")
+    request = Mock(resumable_uri="https://upload.example/session")
+    request.next_chunk.side_effect = [ConnectionError("connection reset"), (None, {"id": "id"})]
+    service = Mock()
+    service.videos.return_value.insert.return_value = request
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
+    sleeps: list[float] = []
+
+    result = uploader.upload_video(
+        video,
+        VideoMetadata("clip.mp4", "Title", "Description"),
+        retry_policy=uploader.RetryPolicy(max_attempts=2, initial_delay=1, sleep=sleeps.append),
+    )
+
+    assert result["video_id"] == "id"
+    assert request.next_chunk.call_count == 2
+    assert sleeps == [1]
+
+
+def test_non_network_os_error_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video contents")
+    request = Mock(resumable_uri="https://upload.example/session")
+    request.next_chunk.side_effect = PermissionError("local file access failed")
+    service = Mock()
+    service.videos.return_value.insert.return_value = request
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
+    sleeps: list[float] = []
+
+    with pytest.raises(uploader.ResumableUploadInterruptedError):
+        uploader.upload_video(
+            video,
+            VideoMetadata("clip.mp4", "Title", "Description"),
+            retry_policy=uploader.RetryPolicy(max_attempts=3, sleep=sleeps.append),
+        )
+
+    assert request.next_chunk.call_count == 1
+    assert sleeps == []
+
+
+def test_retry_exhaustion_preserves_uploading_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video, record, repository = _uploading_record(tmp_path)
+    assert record is not None
+    record = repository.save_upload_session(
+        record.video_hash,
+        session_uri="https://upload.example/session",
+        video_path=str(video),
+        file_size=video.stat().st_size,
+        request_json='{"request": true}',
+        resumable_progress=0,
+    )
+    request = Mock(resumable_uri=record.session_uri)
+    request.next_chunk.side_effect = ConnectionError("temporary network failure")
+    service = Mock(_http=Mock(), _model=Mock(response=Mock()))
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader.HttpRequest, "from_json", Mock(return_value=request))
+    sleeps: list[float] = []
+
+    with pytest.raises(uploader.UploadRetryExhaustedError):
+        uploader.resume_upload(
+            record,
+            history_repository=repository,
+            retry_policy=uploader.RetryPolicy(max_attempts=2, initial_delay=1, sleep=sleeps.append),
+        )
+
+    assert request.next_chunk.call_count == 2
+    assert sleeps == [1]
+    persisted = repository.get(record.video_hash)
+    assert persisted is not None
+    assert persisted.status == "uploading"
+
+
 def test_session_uri_is_persisted_before_first_data_request(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -139,7 +296,7 @@ def test_initial_session_persistence_failure_blocks_first_chunk(
     monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
     callback = Mock(side_effect=RuntimeError("database unavailable"))
 
-    with pytest.raises(uploader.ResumableUploadInterruptedError):
+    with pytest.raises(uploader.UploadSessionPersistenceError):
         uploader.upload_video(
             video,
             VideoMetadata("clip.mp4", "Title", "Description"),
@@ -241,7 +398,7 @@ def test_resume_queries_session_then_uses_server_offset(
     request.resumable_progress = 2
     calls: list[bool] = []
 
-    def next_chunk():
+    def next_chunk(*, num_retries: int = 0):
         calls.append(request._in_error_state)
         if len(calls) == 1:
             request.resumable_progress = 7
@@ -359,7 +516,7 @@ def test_crash_before_session_uri_persistence_does_not_invent_state(
     video.write_bytes(b"video contents")
     request = Mock()
     request.resumable_uri = None
-    request.next_chunk.side_effect = OSError("connection lost")
+    request.next_chunk.side_effect = ConnectionError("connection lost")
     service = Mock()
     service.videos.return_value.insert.return_value = request
     monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
@@ -377,13 +534,13 @@ def test_interruption_after_session_creation_is_distinguished(
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"video contents")
     request = Mock(resumable_uri="https://upload.example/session")
-    request.next_chunk.side_effect = OSError("connection lost")
+    request.next_chunk.side_effect = ConnectionError("connection lost")
     service = Mock()
     service.videos.return_value.insert.return_value = request
     monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
     monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
 
-    with pytest.raises(uploader.ResumableUploadInterruptedError, match="session may be recoverable"):
+    with pytest.raises(uploader.UploadRetryExhaustedError, match="saved session remains recoverable"):
         uploader.upload_video(video, VideoMetadata("clip.mp4", "Title", "Description"))
 
 

@@ -47,3 +47,7 @@ logs/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Local video splitter test files
+test_sample.mp4
+test_output/

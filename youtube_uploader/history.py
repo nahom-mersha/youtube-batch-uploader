@@ -57,6 +57,11 @@ class UploadHistoryRecord:
     youtube_video_id: str | None
     created_at: str
     updated_at: str
+    session_uri: str | None = None
+    video_path: str | None = None
+    file_size: int | None = None
+    request_json: str | None = None
+    resumable_progress: int = 0
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,19 @@ class UploadHistory:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_upload_history_status ON upload_history(status)"
             )
+            existing_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(upload_history)").fetchall()
+            }
+            for name, definition in (
+                ("session_uri", "TEXT"),
+                ("video_path", "TEXT"),
+                ("file_size", "INTEGER"),
+                ("request_json", "TEXT"),
+                ("resumable_progress", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in existing_columns:
+                    connection.execute(f"ALTER TABLE upload_history ADD COLUMN {name} {definition}")
 
     @staticmethod
     def _record(row: sqlite3.Row) -> UploadHistoryRecord:
@@ -129,6 +147,11 @@ class UploadHistory:
             youtube_video_id=row["youtube_video_id"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            session_uri=row["session_uri"],
+            video_path=row["video_path"],
+            file_size=row["file_size"],
+            request_json=row["request_json"],
+            resumable_progress=row["resumable_progress"],
         )
 
     def add_pending(self, video_hash: str, filename: str, title: str) -> UploadHistoryRecord:
@@ -205,6 +228,47 @@ class UploadHistory:
             raise InvalidHistoryValueError("YouTube video ID cannot be empty.")
         return self._transition(video_hash, "uploaded", youtube_video_id.strip())
 
+    def save_upload_session(
+        self,
+        video_hash: str,
+        *,
+        session_uri: str,
+        video_path: str,
+        file_size: int,
+        request_json: str,
+        resumable_progress: int,
+    ) -> UploadHistoryRecord:
+        """Persist resumable state for an upload already claimed by this record."""
+        video_hash = _validate_video_hash(video_hash)
+        _validate_text_value(session_uri, "session URI")
+        _validate_text_value(video_path, "video path")
+        if file_size < 0 or resumable_progress < 0:
+            raise InvalidHistoryValueError("Upload file size and progress cannot be negative.")
+        timestamp = _timestamp()
+        with self._connect() as connection:
+            update = connection.execute(
+                "UPDATE upload_history SET session_uri = ?, video_path = ?, file_size = ?, "
+                "request_json = ?, resumable_progress = ?, updated_at = ? "
+                "WHERE video_hash = ? AND status = 'uploading'",
+                (
+                    session_uri,
+                    video_path,
+                    file_size,
+                    request_json,
+                    resumable_progress,
+                    timestamp,
+                    video_hash,
+                ),
+            )
+            if update.rowcount != 1:
+                raise InvalidStatusTransitionError(
+                    "Cannot save resumable state unless the record is uploading."
+                )
+        record = self.get(video_hash)
+        if record is None:
+            raise HistoryRecordNotFoundError(f"No upload history record for video hash {video_hash}.")
+        return record
+
     def mark_failed(self, video_hash: str) -> UploadHistoryRecord:
         return self._transition(video_hash, "failed")
 
@@ -232,8 +296,18 @@ class UploadHistory:
             # cannot overwrite a transition made by another repository instance.
             if new_status == "uploaded":
                 update = connection.execute(
-                    "UPDATE upload_history SET status = ?, youtube_video_id = ?, updated_at = ? WHERE video_hash = ? AND status = ?",
+                    "UPDATE upload_history SET status = ?, youtube_video_id = ?, "
+                    "session_uri = NULL, video_path = NULL, file_size = NULL, "
+                    "request_json = NULL, resumable_progress = 0, updated_at = ? "
+                    "WHERE video_hash = ? AND status = ?",
                     (new_status, youtube_video_id, timestamp, video_hash, expected_statuses[0]),
+                )
+            elif new_status == "failed":
+                update = connection.execute(
+                    "UPDATE upload_history SET status = ?, session_uri = NULL, video_path = NULL, "
+                    "file_size = NULL, request_json = NULL, resumable_progress = 0, updated_at = ? "
+                    "WHERE video_hash = ? AND status = ?",
+                    (new_status, timestamp, video_hash, expected_statuses[0]),
                 )
             else:
                 update = connection.execute(

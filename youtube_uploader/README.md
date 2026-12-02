@@ -44,3 +44,7 @@ python -m youtube_uploader upload --input videos --metadata metadata.csv --execu
 ```
 
 Confirmed uploads use the external SQLite history database to identify video content by SHA-256. Videos already marked `uploaded`, `failed`, or `uploading` are skipped; an `uploading` record is treated as uncertain and is never retried automatically.
+
+## Interrupted resumable uploads
+
+During a confirmed upload, the resumable session URI and request state are stored in the external SQLite history database after YouTube creates the session. `resume_upload()` verifies the original file hash and size, queries the saved session, and continues an incomplete session without starting a new upload. A completed session returns its original video ID. Missing or expired session information remains uncertain and requires manual intervention. If the process crashes before YouTube returns the session URI, automatic recovery may be impossible.

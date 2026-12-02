@@ -13,7 +13,14 @@ from .history import (
     calculate_video_hash,
 )
 from .metadata import MetadataError, VideoMetadata, load_metadata, match_metadata_to_videos
-from .uploader import UploadResult, VideoUploadError, VideoUploadFailedError, upload_video
+from .uploader import (
+    UploadResult,
+    ResumableUploadInterruptedError,
+    UploadSessionState,
+    VideoUploadError,
+    VideoUploadFailedError,
+    upload_video,
+)
 
 
 class BatchError(ValueError):
@@ -192,8 +199,21 @@ def upload_batch(
             raise UploadHistoryUpdateError(
                 f"Could not claim upload history for {video_path.name}; upload was not started."
             )
+
+        def persist_session(state: UploadSessionState) -> None:
+            repository.save_upload_session(
+                video_hash,
+                session_uri=state.session_uri,
+                video_path=state.video_path,
+                file_size=state.file_size,
+                request_json=state.request_json,
+                resumable_progress=state.resumable_progress,
+            )
+
         try:
-            result = upload_video(video_path, metadata)
+            result = upload_video(video_path, metadata, session_callback=persist_session)
+        except ResumableUploadInterruptedError:
+            raise
         except VideoUploadError as error:
             try:
                 repository.mark_failed(video_hash)

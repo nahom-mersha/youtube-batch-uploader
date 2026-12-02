@@ -190,7 +190,7 @@ def test_competing_batch_claims_allow_only_one_upload(
     first_repository.add_pending(video_hash, prepared.metadata[0].filename, prepared.metadata[0].title)
     second_result: list[batch.BatchUploadResult] = []
 
-    def upload_once(path: Path, metadata: VideoMetadata) -> dict[str, object]:
+    def upload_once(path: Path, metadata: VideoMetadata, **kwargs: object) -> dict[str, object]:
         second_result.append(
             batch.upload_batch(
                 batch.PreparedBatch(prepared.video_paths[:1], prepared.metadata[:1]),
@@ -235,7 +235,7 @@ def test_confirmed_uploads_are_sequential_and_pair_metadata(
     prepared = sample_prepared_batch(tmp_path)
     calls: list[tuple[Path, VideoMetadata]] = []
 
-    def fake_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
+    def fake_upload(path: Path, item: VideoMetadata, **kwargs: object) -> dict[str, object]:
         calls.append((path, item))
         return {"video_id": item.filename, "response": {"id": item.filename}}
 
@@ -262,7 +262,7 @@ def test_upload_failure_is_recorded_and_later_video_continues(
     attempted: list[str] = []
     original_error = VideoUploadFailedError("network failure")
 
-    def fake_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
+    def fake_upload(path: Path, item: VideoMetadata, **kwargs: object) -> dict[str, object]:
         attempted.append(path.name)
         if path.name == "second.mp4":
             raise original_error
@@ -285,7 +285,7 @@ def test_unexpected_programming_error_propagates(
 ) -> None:
     prepared = sample_prepared_batch(tmp_path)
 
-    def broken_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
+    def broken_upload(path: Path, item: VideoMetadata, **kwargs: object) -> dict[str, object]:
         raise TypeError("programming bug")
 
     repository = UploadHistory(tmp_path / "history.db")
@@ -309,7 +309,7 @@ def test_existing_pending_record_proceeds_with_upload(
     monkeypatch.setattr(
         batch,
         "upload_video",
-        Mock(side_effect=lambda path, metadata: {"video_id": path.name, "response": {}}),
+        Mock(side_effect=lambda path, metadata, **kwargs: {"video_id": path.name, "response": {}}),
     )
 
     result = batch.upload_batch(prepared, dry_run=False, confirm=True, history_repository=repository)

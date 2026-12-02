@@ -51,3 +51,7 @@ Thumbs.db
 # Local video splitter test files
 test_sample.mp4
 test_output/
+
+# Google OAuth credentials and tokens
+config/client_secret.json
+config/token.json

@@ -137,6 +137,19 @@ def test_competing_transition_cannot_both_succeed(tmp_path: Path) -> None:
     assert first_record is not None
     assert first_record.status == "uploading"
 
+
+def test_claim_upload_returns_ownership_result(tmp_path: Path) -> None:
+    repository = history.UploadHistory(tmp_path / "history.db")
+    repository.add_pending(HASH_A, "clip.mp4", "Title")
+
+    first_claim = repository.claim_upload(HASH_A)
+    second_claim = repository.claim_upload(HASH_A)
+
+    assert first_claim.claimed is True
+    assert first_claim.record.status == "uploading"
+    assert second_claim.claimed is False
+    assert second_claim.record.status == "uploading"
+
 @pytest.mark.parametrize("video_hash", ["", "abc", "g" * 64, "a" * 63])
 def test_invalid_video_hash_is_rejected(tmp_path: Path, video_hash: str) -> None:
     repository = history.UploadHistory(tmp_path / "history.db")

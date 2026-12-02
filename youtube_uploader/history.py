@@ -59,6 +59,14 @@ class UploadHistoryRecord:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class UploadClaim:
+    """Result of attempting to claim a pending upload record."""
+
+    claimed: bool
+    record: UploadHistoryRecord
+
+
 def default_database_path() -> Path:
     """Return the per-user Windows application database path."""
     local_app_data = os.environ.get("LOCALAPPDATA")
@@ -170,6 +178,27 @@ class UploadHistory:
 
     def mark_uploading(self, video_hash: str) -> UploadHistoryRecord:
         return self._transition(video_hash, "uploading")
+
+    def claim_upload(self, video_hash: str) -> UploadClaim:
+        """Atomically claim a pending record for this upload attempt.
+
+        The conditional update is the ownership check.  A caller that loses
+        the race receives the current record with ``claimed=False``.
+        """
+        video_hash = _validate_video_hash(video_hash)
+        timestamp = _timestamp()
+        with self._connect() as connection:
+            update = connection.execute(
+                "UPDATE upload_history SET status = 'uploading', updated_at = ? "
+                "WHERE video_hash = ? AND status = 'pending'",
+                (timestamp, video_hash),
+            )
+            row = connection.execute(
+                "SELECT * FROM upload_history WHERE video_hash = ?", (video_hash,)
+            ).fetchone()
+            if row is None:
+                raise HistoryRecordNotFoundError(f"No upload history record for video hash {video_hash}.")
+        return UploadClaim(update.rowcount == 1, self._record(row))
 
     def mark_uploaded(self, video_hash: str, youtube_video_id: str) -> UploadHistoryRecord:
         if not youtube_video_id or not youtube_video_id.strip():

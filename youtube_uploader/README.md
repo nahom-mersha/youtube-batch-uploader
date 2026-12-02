@@ -42,3 +42,5 @@ To request real uploads, add `--execute`. The CLI displays the preview and requi
 ```powershell
 python -m youtube_uploader upload --input videos --metadata metadata.csv --execute
 ```
+
+Confirmed uploads use the external SQLite history database to identify video content by SHA-256. Videos already marked `uploaded`, `failed`, or `uploading` are skipped; an `uploading` record is treated as uncertain and is never retried automatically.

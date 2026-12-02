@@ -32,10 +32,14 @@ def _show_upload_result(result: BatchUploadResult, output_func: Callable[[str], 
         return 0
     output_func(f"Successful uploads: {result.success_count}")
     output_func(f"Failed uploads: {result.failure_count}")
+    output_func(f"Skipped uploads: {result.skipped_count}")
     for success in result.successes:
         output_func(f"Uploaded {success.filename}: YouTube video ID {success.result['video_id']}")
     for failure in result.failures:
         output_func(f"Failed {failure.filename}: {failure.error}")
+    for skipped in result.skipped:
+        detail = f" ({skipped.youtube_video_id})" if skipped.youtube_video_id else ""
+        output_func(f"Skipped {skipped.filename}: {skipped.reason}{detail}")
     return 1 if result.failure_count else 0
 
 

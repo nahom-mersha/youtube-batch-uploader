@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from youtube_uploader import batch
+from youtube_uploader.history import UploadHistory, VideoHashError
 from youtube_uploader.metadata import VideoMetadata
 from youtube_uploader.uploader import VideoUploadFailedError
 
@@ -108,8 +109,12 @@ def test_preparation_does_not_call_upload_video(monkeypatch: pytest.MonkeyPatch,
     assert prepared.total_videos == 1
 
 
-def sample_prepared_batch() -> batch.PreparedBatch:
+def sample_prepared_batch(tmp_path: Path | None = None) -> batch.PreparedBatch:
     paths = (Path("first.mp4"), Path("second.mp4"), Path("third.mp4"))
+    if tmp_path is not None:
+        paths = tuple(tmp_path / path.name for path in paths)
+        for index, path in enumerate(paths):
+            path.write_bytes(f"video-{index}".encode())
     items = tuple(VideoMetadata(path.name, f"Title {index}", "Description") for index, path in enumerate(paths))
     return batch.PreparedBatch(paths, items)
 
@@ -136,6 +141,86 @@ def test_dry_run_is_default_and_never_uploads(monkeypatch: pytest.MonkeyPatch) -
     upload.assert_not_called()
 
 
+def test_dry_run_does_not_hash_or_open_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    prepared = sample_prepared_batch()
+    monkeypatch.setattr(batch, "calculate_video_hash", lambda path: pytest.fail("hashing occurred"))
+    monkeypatch.setattr(batch, "UploadHistory", lambda: pytest.fail("history was opened"))
+
+    outcome = batch.upload_batch(prepared)
+
+    assert outcome.simulated_video_count == prepared.total_videos
+    assert outcome.success_count == 0
+    assert outcome.failure_count == 0
+
+
+def test_hash_failure_stops_before_history_changes_or_uploads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    repository = UploadHistory(tmp_path / "history.db")
+    hashes = iter(("a" * 64,))
+
+    def hash_video(path: Path) -> str:
+        try:
+            return next(hashes)
+        except StopIteration as error:
+            raise VideoHashError("Could not read video file for hashing") from error
+
+    upload = Mock()
+    monkeypatch.setattr(batch, "calculate_video_hash", hash_video)
+    monkeypatch.setattr(batch, "upload_video", upload)
+
+    with pytest.raises(VideoHashError, match="Could not read video"):
+        batch.upload_batch(
+            prepared, dry_run=False, confirm=True, history_repository=repository
+        )
+
+    assert repository.list_records() == []
+    upload.assert_not_called()
+
+
+def test_competing_batch_claims_allow_only_one_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    database_path = tmp_path / "history.db"
+    first_repository = UploadHistory(database_path)
+    second_repository = UploadHistory(database_path)
+    video_hash = batch.calculate_video_hash(prepared.video_paths[0])
+    first_repository.add_pending(video_hash, prepared.metadata[0].filename, prepared.metadata[0].title)
+    second_result: list[batch.BatchUploadResult] = []
+
+    def upload_once(path: Path, metadata: VideoMetadata) -> dict[str, object]:
+        second_result.append(
+            batch.upload_batch(
+                batch.PreparedBatch(prepared.video_paths[:1], prepared.metadata[:1]),
+                dry_run=False,
+                confirm=True,
+                history_repository=second_repository,
+            )
+        )
+        return {"video_id": "uploaded-once", "response": {}}
+
+    upload = Mock(side_effect=upload_once)
+    monkeypatch.setattr(batch, "upload_video", upload)
+
+    first_result = batch.upload_batch(
+        batch.PreparedBatch(prepared.video_paths[:1], prepared.metadata[:1]),
+        dry_run=False,
+        confirm=True,
+        history_repository=first_repository,
+    )
+
+    assert first_result.success_count == 1
+    assert len(second_result) == 1
+    assert second_result[0].skipped_count == 1
+    assert second_result[0].skipped[0].status == "uploading"
+    assert upload.call_count == 1
+    record = first_repository.get(video_hash)
+    assert record is not None
+    assert record.status == "uploaded"
+
+
 def test_real_upload_requires_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
     upload = Mock()
     monkeypatch.setattr(batch, "upload_video", upload)
@@ -145,9 +230,9 @@ def test_real_upload_requires_confirmation(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_confirmed_uploads_are_sequential_and_pair_metadata(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    prepared = sample_prepared_batch()
+    prepared = sample_prepared_batch(tmp_path)
     calls: list[tuple[Path, VideoMetadata]] = []
 
     def fake_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
@@ -160,6 +245,7 @@ def test_confirmed_uploads_are_sequential_and_pair_metadata(
         prepared,
         dry_run=False,
         confirm=True,
+        history_repository=UploadHistory(tmp_path / "history.db"),
         progress_callback=lambda current, total, path: progress.append((current, total, path)),
     )
     assert calls == list(zip(prepared.video_paths, prepared.metadata))
@@ -169,8 +255,10 @@ def test_confirmed_uploads_are_sequential_and_pair_metadata(
     assert [result.result["video_id"] for result in outcome.successes] == ["first.mp4", "second.mp4", "third.mp4"]
 
 
-def test_upload_failure_is_recorded_and_later_video_continues(monkeypatch: pytest.MonkeyPatch) -> None:
-    prepared = sample_prepared_batch()
+def test_upload_failure_is_recorded_and_later_video_continues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
     attempted: list[str] = []
     original_error = VideoUploadFailedError("network failure")
 
@@ -181,19 +269,102 @@ def test_upload_failure_is_recorded_and_later_video_continues(monkeypatch: pytes
         return {"video_id": path.name, "response": {"id": path.name}}
 
     monkeypatch.setattr(batch, "upload_video", fake_upload)
-    outcome = batch.upload_batch(prepared, dry_run=False, confirm=True)
+    outcome = batch.upload_batch(
+        prepared, dry_run=False, confirm=True, history_repository=UploadHistory(tmp_path / "history.db")
+    )
     assert attempted == ["first.mp4", "second.mp4", "third.mp4"]
     assert outcome.success_count == 2 and outcome.failure_count == 1
     assert outcome.failures[0].filename == "second.mp4"
     assert outcome.failures[0].error is original_error
+    records = UploadHistory(tmp_path / "history.db").list_records()
+    assert [record.status for record in records] == ["uploaded", "failed", "uploaded"]
 
 
-def test_unexpected_programming_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    prepared = sample_prepared_batch()
+def test_unexpected_programming_error_propagates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
 
     def broken_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
         raise TypeError("programming bug")
 
+    repository = UploadHistory(tmp_path / "history.db")
     monkeypatch.setattr(batch, "upload_video", broken_upload)
     with pytest.raises(TypeError, match="programming bug"):
-        batch.upload_batch(prepared, dry_run=False, confirm=True)
+        batch.upload_batch(
+            prepared, dry_run=False, confirm=True, history_repository=repository
+        )
+    records = repository.list_records()
+    assert records[0].status == "uploading"
+    assert len(records) == 1
+
+
+def test_existing_pending_record_proceeds_with_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    repository = UploadHistory(tmp_path / "history.db")
+    video_hash = batch.calculate_video_hash(prepared.video_paths[0])
+    repository.add_pending(video_hash, prepared.metadata[0].filename, prepared.metadata[0].title)
+    monkeypatch.setattr(
+        batch,
+        "upload_video",
+        Mock(side_effect=lambda path, metadata: {"video_id": path.name, "response": {}}),
+    )
+
+    result = batch.upload_batch(prepared, dry_run=False, confirm=True, history_repository=repository)
+
+    assert result.success_count == 3
+    record = repository.get(video_hash)
+    assert record is not None
+    assert record.status == "uploaded"
+
+
+@pytest.mark.parametrize("status", ["uploaded", "uploading", "failed"])
+def test_existing_non_pending_records_are_skipped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: str
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    repository = UploadHistory(tmp_path / "history.db")
+    video_hash = batch.calculate_video_hash(prepared.video_paths[0])
+    repository.add_pending(video_hash, prepared.metadata[0].filename, prepared.metadata[0].title)
+    if status in {"uploaded", "uploading"}:
+        repository.mark_uploading(video_hash)
+    if status == "uploaded":
+        repository.mark_uploaded(video_hash, "existing-id")
+    elif status == "failed":
+        repository.mark_uploading(video_hash)
+        repository.mark_failed(video_hash)
+    upload = Mock()
+    monkeypatch.setattr(batch, "upload_video", upload)
+    result = batch.upload_batch(prepared, dry_run=False, confirm=True, history_repository=repository)
+    assert result.skipped[0].status == status
+    assert result.skipped[0].youtube_video_id == ("existing-id" if status == "uploaded" else None)
+    assert upload.call_count == 2
+
+
+def test_history_save_failure_after_upload_surfaces_uncertainty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    repository = Mock(spec=UploadHistory)
+    repository.get.return_value = None
+    repository.add_pending.return_value = Mock(status="pending")
+    repository.mark_uploading.return_value = Mock(status="uploading")
+    repository.mark_uploaded.side_effect = OSError("database unavailable")
+    monkeypatch.setattr(batch, "upload_video", Mock(return_value={"video_id": "new-id", "response": {}}))
+    with pytest.raises(batch.UploadHistoryUpdateError, match="outcome is uncertain"):
+        batch.upload_batch(prepared, dry_run=False, confirm=True, history_repository=repository)
+    repository.mark_uploaded.assert_called_once()
+
+
+def test_missing_video_id_is_failed_before_history_marks_uploaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = sample_prepared_batch(tmp_path)
+    repository = UploadHistory(tmp_path / "history.db")
+    monkeypatch.setattr(batch, "upload_video", Mock(return_value={"video_id": "", "response": {}}))
+    result = batch.upload_batch(prepared, dry_run=False, confirm=True, history_repository=repository)
+    assert result.failure_count == 3
+    assert result.success_count == 0
+    assert all(record.status == "failed" for record in repository.list_records())

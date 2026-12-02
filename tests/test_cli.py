@@ -127,6 +127,24 @@ def test_failed_upload_summary_returns_nonzero(monkeypatch: pytest.MonkeyPatch) 
     assert any("two.mp4" in line and "upload rejected" in line for line in output)
 
 
+def test_skipped_uploads_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_prepare(monkeypatch)
+    result = batch.BatchUploadResult(
+        total_videos=2,
+        dry_run=False,
+        skipped=(batch.SkippedUpload("one.mp4", "uploaded", "already uploaded", "existing-id"),),
+    )
+    monkeypatch.setattr(cli, "upload_batch", Mock(return_value=result))
+    output: list[str] = []
+    assert cli.main(
+        ["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+        input_func=lambda _: "UPLOAD",
+        output_func=output.append,
+    ) == 0
+    assert "Skipped uploads: 1" in output
+    assert any("one.mp4" in line and "already uploaded" in line for line in output)
+
+
 @pytest.mark.parametrize("error", [batch.InputDirectoryError("bad input"), batch.BatchValidationError("bad metadata")])
 def test_expected_input_errors_return_nonzero_and_message(
     monkeypatch: pytest.MonkeyPatch, error: Exception

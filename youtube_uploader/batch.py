@@ -6,8 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .history import (
+    DuplicateHistoryRecordError,
+    UploadHistory,
+    UploadHistoryRecord,
+    calculate_video_hash,
+)
 from .metadata import MetadataError, VideoMetadata, load_metadata, match_metadata_to_videos
-from .uploader import UploadResult, VideoUploadError, upload_video
+from .uploader import UploadResult, VideoUploadError, VideoUploadFailedError, upload_video
 
 
 class BatchError(ValueError):
@@ -24,6 +30,10 @@ class NoVideoFilesError(BatchError):
 
 class UploadConfirmationRequiredError(BatchError):
     """Raised when real uploads are requested without explicit confirmation."""
+
+
+class UploadHistoryUpdateError(BatchError):
+    """Raised when history cannot safely record an upload state transition."""
 
 
 class BatchValidationError(BatchError):
@@ -71,6 +81,16 @@ class FailedUpload:
 
 
 @dataclass(frozen=True)
+class SkippedUpload:
+    """One video deliberately not uploaded because of its history state."""
+
+    filename: str
+    status: str
+    reason: str
+    youtube_video_id: str | None = None
+
+
+@dataclass(frozen=True)
 class BatchUploadResult:
     """Outcome of a dry run or sequential batch upload."""
 
@@ -79,6 +99,7 @@ class BatchUploadResult:
     simulated_count: int = 0
     successes: tuple[SuccessfulUpload, ...] = ()
     failures: tuple[FailedUpload, ...] = ()
+    skipped: tuple[SkippedUpload, ...] = ()
 
     @property
     def success_count(self) -> int:
@@ -87,6 +108,10 @@ class BatchUploadResult:
     @property
     def failure_count(self) -> int:
         return len(self.failures)
+
+    @property
+    def skipped_count(self) -> int:
+        return len(self.skipped)
 
     @property
     def simulated_video_count(self) -> int:
@@ -118,6 +143,7 @@ def upload_batch(
     dry_run: bool = True,
     confirm: bool = False,
     progress_callback: ProgressCallback | None = None,
+    history_repository: UploadHistory | None = None,
 ) -> BatchUploadResult:
     """Simulate by default, or upload each prepared video sequentially.
 
@@ -134,29 +160,90 @@ def upload_batch(
             "Real batch uploads require explicit confirmation (confirm=True)."
         )
 
+    video_hashes = tuple(calculate_video_hash(path) for path in prepared_batch.video_paths)
+    repository = history_repository or UploadHistory()
     successes: list[SuccessfulUpload] = []
     failures: list[FailedUpload] = []
+    skipped: list[SkippedUpload] = []
     for index, (video_path, metadata) in enumerate(
         zip(prepared_batch.video_paths, prepared_batch.metadata), start=1
     ):
+        video_hash = video_hashes[index - 1]
+        record = repository.get(video_hash)
+        if record is None:
+            try:
+                record = repository.add_pending(video_hash, video_path.name, metadata.title)
+            except DuplicateHistoryRecordError:
+                record = repository.get(video_hash)
+                if record is None:
+                    raise UploadHistoryUpdateError(
+                        f"Upload history record for {video_path.name} disappeared after a duplicate insert."
+                    )
+        if record.status in {"uploaded", "uploading", "failed"}:
+            skipped.append(_skipped_upload(video_path, record))
+            _report_progress(progress_callback, index, total, video_path)
+            continue
+        claim = repository.claim_upload(video_hash)
+        if not claim.claimed:
+            if claim.record.status in {"uploaded", "uploading", "failed"}:
+                skipped.append(_skipped_upload(video_path, claim.record))
+                _report_progress(progress_callback, index, total, video_path)
+                continue
+            raise UploadHistoryUpdateError(
+                f"Could not claim upload history for {video_path.name}; upload was not started."
+            )
         try:
             result = upload_video(video_path, metadata)
         except VideoUploadError as error:
+            try:
+                repository.mark_failed(video_hash)
+            except Exception as history_error:
+                raise UploadHistoryUpdateError(
+                    f"Upload failed for {video_path.name}, and its failed state could not be saved."
+                ) from history_error
             failures.append(FailedUpload(video_path.name, error))
         else:
-            successes.append(SuccessfulUpload(video_path.name, result))
-        if progress_callback is not None:
+            video_id = result.get("video_id")
+            if not isinstance(video_id, str) or not video_id.strip():
+                error = VideoUploadFailedError("Upload returned no usable YouTube video ID.")
+                repository.mark_failed(video_hash)
+                failures.append(FailedUpload(video_path.name, error))
+                _report_progress(progress_callback, index, total, video_path)
+                continue
             try:
-                progress_callback(index, total, video_path)
-            except Exception:
-                # UI/reporting callback errors must not interrupt uploads.
-                pass
+                repository.mark_uploaded(video_hash, video_id)
+            except Exception as history_error:
+                raise UploadHistoryUpdateError(
+                    f"YouTube returned a video ID for {video_path.name}, but its uploaded state could not be saved; the outcome is uncertain."
+                ) from history_error
+            successes.append(SuccessfulUpload(video_path.name, result))
+        _report_progress(progress_callback, index, total, video_path)
     return BatchUploadResult(
         total_videos=total,
         dry_run=False,
         successes=tuple(successes),
         failures=tuple(failures),
+        skipped=tuple(skipped),
     )
+
+
+def _skipped_upload(video_path: Path, record: UploadHistoryRecord) -> SkippedUpload:
+    reasons = {
+        "uploaded": "already uploaded",
+        "uploading": "upload outcome is uncertain; automatic retry is disabled",
+        "failed": "previous upload failed; automatic retry is disabled",
+    }
+    return SkippedUpload(video_path.name, record.status, reasons[record.status], record.youtube_video_id)
+
+
+def _report_progress(
+    progress_callback: ProgressCallback | None, index: int, total: int, video_path: Path
+) -> None:
+    if progress_callback is not None:
+        try:
+            progress_callback(index, total, video_path)
+        except Exception:
+            pass
 
 
 def discover_videos(input_directory: str | Path) -> tuple[Path, ...]:

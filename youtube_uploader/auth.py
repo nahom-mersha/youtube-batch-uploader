@@ -42,12 +42,18 @@ class AuthorizationError(OAuthAuthenticationError):
 
 
 def _is_rejected_refresh_token(error: RefreshError) -> bool:
-    """Return whether Google explicitly rejected the refresh token."""
-    details = str(error).lower()
-    return any(
-        marker in details
-        for marker in ("invalid_grant", "invalid grant", "revoked", "expired or revoked")
-    )
+    """Identify explicit token rejection from google-auth's response payload."""
+    # google-auth RefreshError(message, response_data, retryable=...) stores
+    # these as args[0] and args[1]; it does not define a details attribute.
+    response_data = error.args[1] if len(error.args) > 1 else None
+    if isinstance(response_data, dict):
+        code = response_data.get("error")
+        return isinstance(code, str) and code.casefold() in {
+            "invalid_grant", "invalid_token", "token_revoked"
+        }
+    # Older google-auth releases may only expose the OAuth error text.
+    message = error.args[0] if error.args and isinstance(error.args[0], str) else ""
+    return "invalid_grant" in message.casefold() or "invalid grant" in message.casefold()
 
 
 def get_credential_directory() -> Path:
@@ -101,8 +107,8 @@ def get_credentials() -> Credential:
                     ) from unlink_error
                 raise TokenRefreshError(
                     "Saved Google authorization was rejected; the stale token was invalidated and reauthorization is required."
-                ) from error
-            raise TokenRefreshError("Could not refresh saved Google authorization; the saved token was preserved.") from error
+                ) from None
+            raise TokenRefreshError("Could not refresh saved Google authorization; the saved token was preserved.") from None
         except Exception as error:
             raise TokenRefreshError("Could not refresh saved Google authorization.") from error
         _save_credentials(credentials, token_path)

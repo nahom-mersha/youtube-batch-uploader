@@ -376,7 +376,11 @@ def resume_upload(
     except (VideoUploadError, UploadSessionPersistenceError):
         raise
     except Exception:
-        raise VideoUploadFailedError("Resumable YouTube upload recovery failed.") from None
+        # Reconstruction, transport, and callback errors do not prove that the
+        # remote upload failed. Keep the saved history status uncertain.
+        raise ResumableUploadInterruptedError(
+            "Resumable upload recovery was interrupted; the outcome remains uncertain."
+        ) from None
     video_id = response.get("id")
     if not isinstance(video_id, str) or not video_id:
         raise VideoUploadFailedError("Recovered upload completed without returning a video ID.")

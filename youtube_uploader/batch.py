@@ -271,6 +271,8 @@ def _report_progress(
         try:
             progress_callback(index, total, video_path)
         except Exception:
+            # Progress is observational only; a UI/terminal callback failure
+            # must not interrupt an upload already in progress.
             pass
 
 

@@ -1,24 +1,50 @@
 # YouTube Batch Uploader
 
-YouTube Batch Uploader is an in-development Python project for preparing and publishing video content efficiently. It is intended to split a source video into individual clips with FFmpeg, then eventually upload videos in batches to YouTube using the official YouTube Data API v3.
+A Windows-oriented Python application for splitting video files and preparing, previewing, and uploading matched MP4 batches to YouTube Data API v3.
 
-The project is under development. The FFmpeg-based video splitter is available; YouTube batch uploading has not yet been implemented.
+## Features
 
-## Planned capabilities
+- `video_splitter` creates fixed-duration MP4 clips using FFmpeg.
+- `youtube_uploader` validates CSV metadata, previews batches, and simulates uploads by default.
+- Actual uploads are sequential and require `--execute` plus typing exactly `UPLOAD`.
+- SQLite history outside the repository tracks video content by SHA-256 and skips uploaded, failed, or uncertain records to reduce duplicate uploads.
+- Resumable sessions can be recovered with `resume_upload()` when session state is available. Existing sessions use bounded retries (three total attempts by default); failed sessions are not replaced automatically.
+- Progress callbacks are informational. Callback exceptions are suppressed so reporting problems do not interrupt uploads; progress output may therefore be incomplete.
 
-- Split videos into individual clips using FFmpeg (available in `video_splitter/`).
-- Prepare batches of videos and their metadata for review.
-- Upload approved batches through the official YouTube Data API v3.
-- Provide safe defaults, including dry-run support and unlisted uploads.
+## Windows setup
 
-## Status
+Python 3.10 or later is required (the splitter uses Python 3.10 language features). Install FFmpeg and make `ffmpeg` available on `PATH`; FFprobe is recommended and normally included.
 
-Under development. Contributions and implementation details will be added as the project takes shape.
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pytest -q
+```
 
-## Security
+## OAuth setup
 
-Never commit API keys, OAuth client credentials, refresh tokens, or other sensitive data. Keep local credentials in ignored files such as `.env`.
+Create an OAuth Desktop application configuration in Google Cloud and place its downloaded client JSON at `%LOCALAPPDATA%\YouTubeBatchUploader\client_secret.json`. The application never stores credentials in the repository. On the first confirmed real upload, a browser authorization flow starts; the resulting token is stored at `%LOCALAPPDATA%\YouTubeBatchUploader\token.json`. Keep both files private and never share them.
 
-## License
+The default SQLite history database is `%LOCALAPPDATA%\YouTubeBatchUploader\upload_history.db`.
 
-This project is licensed under the [MIT License](LICENSE).
+## Metadata and uploader commands
+
+See [`youtube_uploader/README.md`](youtube_uploader/README.md) for the CSV schema and detailed upload/recovery behavior.
+
+```powershell
+python -m youtube_uploader preview --input videos --metadata metadata.csv
+python -m youtube_uploader upload --input videos --metadata metadata.csv
+python -m youtube_uploader upload --input videos --metadata metadata.csv --execute
+```
+
+The last command shows a preview and prompts for the exact text `UPLOAD`. Anything else cancels without uploading. The default privacy status is Unlisted.
+
+## Limitations
+
+Batch preparation scans only direct-child `.mp4` files. Failed and uncertain history records are not automatically retried. Recovery requires the saved session and unchanged source file. If the process stops after YouTube creates a session but before its URI is persisted, recovery may be impossible; missing or expired sessions require manual intervention. Retry exhaustion leaves the history record `uploading` because the remote outcome may be uncertain.
+
+## Security and license
+
+Never commit OAuth client credentials, tokens, or resumable session information. See [`.gitignore`](.gitignore) for ignored local secret patterns. Licensed under MIT; see [`LICENSE`](LICENSE).

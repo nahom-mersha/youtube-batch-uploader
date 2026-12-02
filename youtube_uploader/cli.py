@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .batch import BatchError, BatchUploadResult, PreparedBatch, prepare_batch, preview_batch, upload_batch
+from .auth import OAuthAuthenticationError
+from .uploader import VideoUploadError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,7 +38,11 @@ def _show_upload_result(result: BatchUploadResult, output_func: Callable[[str], 
     for success in result.successes:
         output_func(f"Uploaded {success.filename}: YouTube video ID {success.result['video_id']}")
     for failure in result.failures:
-        output_func(f"Failed {failure.filename}: {failure.error}")
+        # Exception messages may contain remote request details (including a
+        # resumable session URI). Keep the CLI summary safe; the original
+        # exception remains available on FailedUpload for trusted diagnostics.
+        error_type = type(failure.error).__name__
+        output_func(f"Failed {failure.filename}: upload failed ({error_type}).")
     for skipped in result.skipped:
         detail = f" ({skipped.youtube_video_id})" if skipped.youtube_video_id else ""
         output_func(f"Skipped {skipped.filename}: {skipped.reason}{detail}")
@@ -73,10 +79,17 @@ def main(
     def report_progress(current: int, total: int, path: Path) -> None:
         output_func(f"[{current}/{total}] Attempted {path.name}")
 
-    result = upload_batch(
-        prepared,
-        dry_run=False,
-        confirm=True,
-        progress_callback=report_progress,
-    )
+    try:
+        result = upload_batch(
+            prepared,
+            dry_run=False,
+            confirm=True,
+            progress_callback=report_progress,
+        )
+    except OAuthAuthenticationError:
+        output_func("Error: Google authorization is unavailable. Check OAuth setup and authorize again if needed.")
+        return 2
+    except VideoUploadError as error:
+        output_func(f"Upload could not be completed safely: {error}")
+        return 1
     return _show_upload_result(result, output_func)

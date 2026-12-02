@@ -1,13 +1,8 @@
 # YouTube Uploader
 
-Placeholder for future YouTube Data API v3 batch-upload functionality.
-
 ## Metadata CSV
 
-Default YouTube category: Education (27). If you want a different category, consult the official YouTube category list:
-[https://developers.google.com/youtube/v3/docs/videoCategories/list](https://developers.google.com/youtube/v3/docs/videoCategories/list)
-
-You can specify another category in the optional `category` CSV column. Use a category name; the uploader resolves it to the YouTube category ID.
+Each row matches a video by exact filename. Required fields are `filename`, `title`, and `description`; optional fields include `category`, `privacy_status`, `made_for_kids`, and `tags`.
 
 ```csv
 filename,title,description,category,privacy_status,made_for_kids,tags
@@ -15,36 +10,28 @@ lesson.mp4,Lesson,An introductory lesson,,unlisted,false,"education,lesson"
 review.mp4,Review,A product review,Howto & Style,public,false,"review,products"
 ```
 
-Leave `category` blank to use Education (27), or provide a supported category name to override it.
+Blank or omitted category defaults to Education (YouTube category ID 27). Category values are names, not IDs. Blank privacy defaults to `unlisted`. Supported privacy values are public, private, and unlisted.
 
-## Batch preparation
+## Preview and upload safety
 
-Batch preparation scans only the selected directory (not its subdirectories) for `.mp4` files, sorts them by filename, and matches each filename to one CSV row. It validates metadata and reports both videos without metadata and metadata rows without a video. Preparation does not upload anything; it produces an ordered `PreparedBatch` for a later preview and confirmation step.
-
-`preview_batch()` formats the prepared videos for review. `upload_batch()` defaults to a dry run and never uploads in that mode. Real uploads require both `dry_run=False` and `confirm=True`; videos are then sent sequentially, with per-video successes and failures collected in the result. A failed video does not stop later videos. Temporary failures on an established resumable session receive a bounded retry policy (three total attempts by default); uncertain sessions are never replaced with a new upload.
-
-## Command line
-
-Show a validated preview:
+Preparation checks the directory, metadata, and exact filename matches before any upload. It scans direct-child `.mp4` files only. Preview and dry-run do not authenticate, hash videos, open history, or upload. Real uploads require `--execute` and interactive confirmation by typing exactly `UPLOAD`; there is no confirmation bypass. Uploads are sequential.
 
 ```powershell
 python -m youtube_uploader preview --input videos --metadata metadata.csv
-```
-
-Simulate the upload workflow (the default):
-
-```powershell
 python -m youtube_uploader upload --input videos --metadata metadata.csv
-```
-
-To request real uploads, add `--execute`. The CLI displays the preview and requires you to type exactly `UPLOAD` before it starts:
-
-```powershell
 python -m youtube_uploader upload --input videos --metadata metadata.csv --execute
 ```
 
-Confirmed uploads use the external SQLite history database to identify video content by SHA-256. Videos already marked `uploaded`, `failed`, or `uploading` are skipped; an `uploading` record is treated as uncertain and is never retried automatically.
+The optional progress callback is informational. Callback exceptions are suppressed so reporting problems cannot interrupt uploads; progress display may be incomplete.
 
-## Interrupted resumable uploads
+## History, retries, and recovery
 
-During a confirmed upload, the resumable session URI and request state are stored in the external SQLite history database after YouTube creates the session. `resume_upload()` verifies the original file hash and size, queries the saved session, and continues an incomplete session without starting a new upload. A completed session returns its original video ID. Missing or expired session information remains uncertain and requires manual intervention. If the process crashes before YouTube returns the session URI, automatic recovery may be impossible.
+History is stored by default at `%LOCALAPPDATA%\YouTubeBatchUploader\upload_history.db`, using a SHA-256 content hash. Existing uploaded, failed, and uploading records are skipped. The uploading state means the outcome is uncertain; failed and uncertain records are not automatically retried.
+
+An established resumable session has bounded exponential retries (three total attempts by default). Recovery queries the existing session and follows the server-acknowledged offset. It requires the saved session URI and an unchanged source file. Retry exhaustion leaves the record uploading. Missing or expired session state requires manual intervention; the tool never starts a replacement upload for an uncertain record. A crash after session creation but before the URI is persisted may prevent recovery.
+
+## OAuth setup
+
+Place the Google OAuth Desktop client configuration at `%LOCALAPPDATA%\YouTubeBatchUploader\client_secret.json`. The first confirmed upload opens a browser for authorization. The token is saved at `%LOCALAPPDATA%\YouTubeBatchUploader\token.json`. Do not share either file or copy them into the repository.
+
+For Python setup, dependencies, tests, and video splitting instructions, see the [project README](../README.md) and [`video_splitter/README.md`](../video_splitter/README.md).

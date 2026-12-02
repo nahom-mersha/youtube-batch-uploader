@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from google.auth.exceptions import RefreshError, TransportError
 
 from youtube_uploader import auth
 
@@ -70,6 +71,54 @@ def test_temporary_refresh_failure_preserves_token(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(auth.Credentials, "from_authorized_user_file", Mock(return_value=credentials))
     with pytest.raises(auth.TokenRefreshError, match="preserved"):
         auth.get_credentials()
+    assert token_path.read_text(encoding="utf-8") == "placeholder"
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"error": "invalid_grant", "error_description": "Refresh token expired or revoked"},
+        {"error": "invalid_grant", "error_description": "Token is no longer valid"},
+    ],
+)
+def test_structured_rejected_refresh_error_invalidates_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, details: dict[str, str]
+) -> None:
+    directory = setup_dir(monkeypatch, tmp_path)
+    token_path = directory / auth.TOKEN_FILENAME
+    token_path.write_text("placeholder", encoding="utf-8")
+    credentials = Mock(valid=False, expired=True, refresh_token="fake")
+    error = RefreshError("OAuth refresh rejected", details, retryable=False)
+    credentials.refresh.side_effect = error
+    monkeypatch.setattr(auth.Credentials, "from_authorized_user_file", Mock(return_value=credentials))
+
+    with pytest.raises(auth.TokenRefreshError, match="reauthorization is required") as raised:
+        auth.get_credentials()
+
+    assert not token_path.exists()
+    assert "placeholder" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RefreshError("temporarily unavailable", {"error": "server_error"}, retryable=True),
+        TransportError("connection reset"),
+    ],
+)
+def test_transient_refresh_errors_preserve_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: Exception
+) -> None:
+    directory = setup_dir(monkeypatch, tmp_path)
+    token_path = directory / auth.TOKEN_FILENAME
+    token_path.write_text("placeholder", encoding="utf-8")
+    credentials = Mock(valid=False, expired=True, refresh_token="fake")
+    credentials.refresh.side_effect = failure
+    monkeypatch.setattr(auth.Credentials, "from_authorized_user_file", Mock(return_value=credentials))
+
+    with pytest.raises(auth.TokenRefreshError):
+        auth.get_credentials()
+
     assert token_path.read_text(encoding="utf-8") == "placeholder"
 
 

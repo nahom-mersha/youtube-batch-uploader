@@ -6,7 +6,9 @@ from unittest.mock import Mock
 import pytest
 
 from youtube_uploader import batch, cli
+from youtube_uploader.auth import AuthorizationError, ClientSecretNotFoundError, TokenRefreshError
 from youtube_uploader.metadata import VideoMetadata
+from youtube_uploader.uploader import VideoUploadFailedError
 
 
 def prepared() -> batch.PreparedBatch:
@@ -124,7 +126,40 @@ def test_failed_upload_summary_returns_nonzero(monkeypatch: pytest.MonkeyPatch) 
     )
     assert code == 1
     assert "Successful uploads: 1" in output and "Failed uploads: 1" in output
-    assert any("two.mp4" in line and "upload rejected" in line for line in output)
+    assert any("two.mp4" in line and "RuntimeError" in line for line in output)
+    assert all("upload rejected" not in line for line in output)
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "https://upload.example/session-secret",
+        "access_token=secret-value",
+        "refresh token: private-value",
+        "OAuth response included client_secret",
+    ],
+)
+def test_failure_summary_never_prints_exception_details(
+    monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    patch_prepare(monkeypatch)
+    result = batch.BatchUploadResult(
+        total_videos=1,
+        dry_run=False,
+        failures=(batch.FailedUpload("one.mp4", RuntimeError(secret)),),
+    )
+    monkeypatch.setattr(cli, "upload_batch", Mock(return_value=result))
+    output: list[str] = []
+
+    code = cli.main(
+        ["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+        input_func=lambda _: "UPLOAD",
+        output_func=output.append,
+    )
+
+    assert code == 1
+    assert "Failed one.mp4: upload failed (RuntimeError)." in output
+    assert secret not in "\n".join(output)
 
 
 def test_skipped_uploads_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,3 +195,45 @@ def test_unexpected_prepare_error_is_not_hidden(monkeypatch: pytest.MonkeyPatch)
     patch_prepare(monkeypatch, TypeError("bug"))
     with pytest.raises(TypeError, match="bug"):
         cli.main(["preview", "--input", "videos", "--metadata", "metadata.csv"], output_func=lambda _: None)
+
+
+@pytest.mark.parametrize("error", [AuthorizationError("private token detail"), ClientSecretNotFoundError("secret path") , TokenRefreshError("refresh response secret")])
+def test_oauth_errors_are_sanitized_and_nonzero(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    patch_prepare(monkeypatch)
+    monkeypatch.setattr(cli, "upload_batch", Mock(side_effect=error))
+    output: list[str] = []
+    code = cli.main(
+        ["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+        input_func=lambda _: "UPLOAD",
+        output_func=output.append,
+    )
+    rendered = "\n".join(output)
+    assert code == 2
+    assert "Google authorization is unavailable" in rendered
+    assert "private token detail" not in rendered
+    assert "secret path" not in rendered
+    assert "refresh response secret" not in rendered
+
+
+def test_expected_upload_error_is_clean_and_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_prepare(monkeypatch)
+    monkeypatch.setattr(cli, "upload_batch", Mock(side_effect=VideoUploadFailedError("request rejected safely")))
+    output: list[str] = []
+    code = cli.main(
+        ["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+        input_func=lambda _: "UPLOAD",
+        output_func=output.append,
+    )
+    assert code == 1
+    assert any("request rejected safely" in line for line in output)
+
+
+def test_unexpected_upload_programming_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_prepare(monkeypatch)
+    monkeypatch.setattr(cli, "upload_batch", Mock(side_effect=TypeError("programming bug")))
+    with pytest.raises(TypeError, match="programming bug"):
+        cli.main(
+            ["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+            input_func=lambda _: "UPLOAD",
+            output_func=lambda _: None,
+        )

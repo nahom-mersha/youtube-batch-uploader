@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from googleapiclient.errors import HttpError
+from googleapiclient.errors import HttpError, ResumableUploadError
 from googleapiclient.http import HttpRequest, MediaFileUpload
 
 from youtube_uploader import uploader
@@ -207,6 +207,65 @@ def test_retry_exhaustion_preserves_uploading_history(
     persisted = repository.get(record.video_hash)
     assert persisted is not None
     assert persisted.status == "uploading"
+
+
+def test_real_request_retries_resumable_error_after_server_offset_sync(
+    tmp_path: Path,
+) -> None:
+    """The installed request must query the same session before sending again."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"abcdefgh")
+
+    class Response(dict[str, str]):
+        def __init__(self, status: int, **headers: str) -> None:
+            super().__init__(headers)
+            self.status = status
+            self.reason = "temporary failure"
+
+    session_uri = "https://upload.example/private-session"
+    requests: list[tuple[str, str, dict[str, str], bytes | None]] = []
+
+    class Transport:
+        attempts = 0
+
+        def request(self, uri: str, method: str = "GET", body: bytes | None = None, headers=None):
+            headers = dict(headers or {})
+            requests.append((uri, method, headers, body))
+            if uri == "https://upload.example/init":
+                return Response(200, location=session_uri), b""
+            if method == "PUT" and headers.get("Content-Range", "").startswith("bytes */"):
+                return Response(308, range="bytes=0-3"), b""
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ResumableUploadError(Response(503), b"temporary failure", uri=uri)
+            return Response(200), b'{"id":"resumed-id"}'
+
+    transport = Transport()
+    request = HttpRequest(
+        transport,
+        lambda response, content: json.loads(content.decode("utf-8")),
+        uri="https://upload.example/init",
+        method="POST",
+        body="{}",
+        headers={},
+        methodId="youtube.videos.insert",
+        resumable=MediaFileUpload(str(video), mimetype="video/*", chunksize=4, resumable=True),
+    )
+    sleep_calls: list[float] = []
+    policy = uploader.RetryPolicy(max_attempts=2, initial_delay=0, sleep=sleep_calls.append)
+
+    status, response = uploader._next_chunk_with_retries(request, policy)
+
+    assert status is None
+    assert response == {"id": "resumed-id"}
+    assert request.resumable_uri == session_uri
+    assert request.resumable_progress == 4
+    assert requests[0][0] == "https://upload.example/init"
+    assert [entry[0] for entry in requests[1:]] == [session_uri] * 3
+    assert requests[2][2]["Content-Range"] == "bytes */8"
+    assert requests[3][2]["Content-Range"] == "bytes 4-7/8"
+    assert sleep_calls == [0]
+    assert session_uri not in str(response)
 
 
 def test_session_uri_is_persisted_before_first_data_request(

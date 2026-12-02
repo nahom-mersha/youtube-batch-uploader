@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from youtube_uploader import batch
 from youtube_uploader.metadata import VideoMetadata
+from youtube_uploader.uploader import VideoUploadFailedError
 
 
 def make_csv(directory: Path, rows: list[str]) -> Path:
@@ -104,3 +106,94 @@ def test_preparation_does_not_call_upload_video(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr("youtube_uploader.uploader.upload_video", lambda *args: pytest.fail("upload called"))
     prepared = batch.prepare_batch(tmp_path, csv_path)
     assert prepared.total_videos == 1
+
+
+def sample_prepared_batch() -> batch.PreparedBatch:
+    paths = (Path("first.mp4"), Path("second.mp4"), Path("third.mp4"))
+    items = tuple(VideoMetadata(path.name, f"Title {index}", "Description") for index, path in enumerate(paths))
+    return batch.PreparedBatch(paths, items)
+
+
+def test_preview_contains_video_details_without_uploading(monkeypatch: pytest.MonkeyPatch) -> None:
+    prepared = sample_prepared_batch()
+    monkeypatch.setattr(batch, "upload_video", lambda *args: pytest.fail("preview uploaded"))
+    preview = batch.preview_batch(prepared)
+    assert "3 video(s)" in preview
+    assert "first.mp4" in preview and "Title 0" in preview
+    assert "Privacy: unlisted" in preview and "Category ID: 27" in preview
+
+
+def test_dry_run_is_default_and_never_uploads(monkeypatch: pytest.MonkeyPatch) -> None:
+    upload = Mock()
+    monkeypatch.setattr(batch, "upload_video", upload)
+    outcome = batch.upload_batch(sample_prepared_batch())
+    assert outcome.dry_run is True
+    assert outcome.total_videos == 3
+    assert outcome.simulated_count == 3
+    assert outcome.simulated_video_count == 3
+    assert outcome.success_count == 0
+    assert outcome.failure_count == 0
+    upload.assert_not_called()
+
+
+def test_real_upload_requires_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    upload = Mock()
+    monkeypatch.setattr(batch, "upload_video", upload)
+    with pytest.raises(batch.UploadConfirmationRequiredError, match="confirm=True"):
+        batch.upload_batch(sample_prepared_batch(), dry_run=False)
+    upload.assert_not_called()
+
+
+def test_confirmed_uploads_are_sequential_and_pair_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = sample_prepared_batch()
+    calls: list[tuple[Path, VideoMetadata]] = []
+
+    def fake_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
+        calls.append((path, item))
+        return {"video_id": item.filename, "response": {"id": item.filename}}
+
+    monkeypatch.setattr(batch, "upload_video", fake_upload)
+    progress: list[tuple[int, int, Path]] = []
+    outcome = batch.upload_batch(
+        prepared,
+        dry_run=False,
+        confirm=True,
+        progress_callback=lambda current, total, path: progress.append((current, total, path)),
+    )
+    assert calls == list(zip(prepared.video_paths, prepared.metadata))
+    assert [item.filename for _, item in calls] == ["first.mp4", "second.mp4", "third.mp4"]
+    assert progress == [(i, 3, path) for i, path in enumerate(prepared.video_paths, start=1)]
+    assert outcome.success_count == 3 and outcome.failure_count == 0
+    assert [result.result["video_id"] for result in outcome.successes] == ["first.mp4", "second.mp4", "third.mp4"]
+
+
+def test_upload_failure_is_recorded_and_later_video_continues(monkeypatch: pytest.MonkeyPatch) -> None:
+    prepared = sample_prepared_batch()
+    attempted: list[str] = []
+    original_error = VideoUploadFailedError("network failure")
+
+    def fake_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
+        attempted.append(path.name)
+        if path.name == "second.mp4":
+            raise original_error
+        return {"video_id": path.name, "response": {"id": path.name}}
+
+    monkeypatch.setattr(batch, "upload_video", fake_upload)
+    outcome = batch.upload_batch(prepared, dry_run=False, confirm=True)
+    assert attempted == ["first.mp4", "second.mp4", "third.mp4"]
+    assert outcome.success_count == 2 and outcome.failure_count == 1
+    assert outcome.failures[0].filename == "second.mp4"
+    assert outcome.failures[0].error is original_error
+
+
+def test_unexpected_programming_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    prepared = sample_prepared_batch()
+
+    def broken_upload(path: Path, item: VideoMetadata) -> dict[str, object]:
+        raise TypeError("programming bug")
+
+    monkeypatch.setattr(batch, "upload_video", broken_upload)
+    with pytest.raises(TypeError, match="programming bug"):
+        batch.upload_batch(prepared, dry_run=False, confirm=True)

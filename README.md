@@ -45,6 +45,21 @@ The last command shows a preview and prompts for the exact text `UPLOAD`. Anythi
 
 Batch preparation scans only direct-child `.mp4` files. Failed and uncertain history records are not automatically retried. Recovery requires the saved session and unchanged source file. If the process stops after YouTube creates a session but before its URI is persisted, recovery may be impossible; missing or expired sessions require manual intervention. Retry exhaustion leaves the history record `uploading` because the remote outcome may be uncertain.
 
-## Security and license
+## Security
 
-Never commit OAuth client credentials, tokens, or resumable session information. See [`.gitignore`](.gitignore) for ignored local secret patterns. Licensed under MIT; see [`LICENSE`](LICENSE).
+Never commit OAuth client credentials, tokens, or resumable session information. See [`.gitignore`](.gitignore) for ignored local secret patterns.
+
+## Attribution
+
+If you use, modify, or build upon this project, I would appreciate it if you acknowledged the original project and its author.
+
+Please include a reference to:
+
+- **Author:** Nahom Mersha Alehegne
+- **Original repository:** [youtube-batch-uploader](https://github.com/nahom-mersha/youtube-batch-uploader)
+
+Attribution is appreciated and helps others discover the original project.
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.

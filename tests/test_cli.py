@@ -162,6 +162,43 @@ def test_failure_summary_never_prints_exception_details(
     assert secret not in "\n".join(output)
 
 
+def test_failure_summary_displays_only_safe_structured_api_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_prepare(monkeypatch)
+    error = VideoUploadFailedError(
+        "wrapped", http_status=403, api_reason="quotaExceeded",
+        api_message="YouTube API quota was exceeded.",
+    )
+    result = batch.BatchUploadResult(
+        total_videos=1, dry_run=False,
+        failures=(batch.FailedUpload("one.mp4", error),),
+    )
+    monkeypatch.setattr(cli, "upload_batch", Mock(return_value=result))
+    output: list[str] = []
+    cli.main(["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+             input_func=lambda _: "UPLOAD", output_func=output.append)
+    rendered = "\n".join(output)
+    assert "HTTP 403" in rendered and "quotaExceeded" in rendered
+    assert "YouTube API quota was exceeded." in rendered
+
+
+def test_retry_exhaustion_top_level_message_includes_safe_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    from youtube_uploader.uploader import UploadRetryExhaustedError
+
+    patch_prepare(monkeypatch)
+    error = UploadRetryExhaustedError(
+        "Temporary upload failures persisted.", http_status=503,
+        api_reason="backendError", api_message="The YouTube API rejected the upload request.",
+    )
+    monkeypatch.setattr(cli, "upload_batch", Mock(side_effect=error))
+    output: list[str] = []
+    code = cli.main(
+        ["upload", "--input", "videos", "--metadata", "metadata.csv", "--execute"],
+        input_func=lambda _: "UPLOAD", output_func=output.append,
+    )
+    assert code == 1
+    assert any("HTTP 503" in line and "backendError" in line for line in output)
+
+
 def test_skipped_uploads_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_prepare(monkeypatch)
     result = batch.BatchUploadResult(

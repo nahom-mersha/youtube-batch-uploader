@@ -127,6 +127,125 @@ def test_upload_retries_rate_limit_403_but_not_other_403(
     assert sleeps == [1]
 
 
+def test_permanent_http_error_has_safe_structured_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    private_uri = "https://upload.example/private-session"
+    error_body = (
+        '{"error":{"code":403,"message":"Bearer super-secret ' + private_uri
+        + '","errors":[{"reason":"quotaExceeded"}]}}'
+    ).encode()
+    request = Mock(resumable_uri=private_uri)
+    request.next_chunk.side_effect = HttpError(Mock(status=403), error_body)
+    service = Mock()
+    service.videos.return_value.insert.return_value = request
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
+
+    with pytest.raises(uploader.VideoUploadFailedError) as raised:
+        uploader.upload_video(video, VideoMetadata("clip.mp4", "T", "D"))
+
+    assert raised.value.http_status == 403
+    assert raised.value.api_reason == "quotaExceeded"
+    assert raised.value.api_message == "YouTube API quota was exceeded."
+    assert private_uri not in str(raised.value)
+    assert "super-secret" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(429, "rateLimitExceeded"), (503, "backendError")],
+)
+def test_retry_exhaustion_preserves_safe_http_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int, reason: str
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    session_uri = "https://upload.example/private-session"
+    body = (
+        '{"error":{"message":"sensitive token ' + session_uri
+        + '","errors":[{"reason":"' + reason + '"}]}}'
+    ).encode()
+    request = Mock(resumable_uri=session_uri)
+    request.next_chunk.side_effect = [HttpError(Mock(status=status), body)] * 2
+    service = Mock()
+    service.videos.return_value.insert.return_value = request
+    monkeypatch.setattr(uploader, "get_youtube_service", Mock(return_value=service))
+    monkeypatch.setattr(uploader, "MediaFileUpload", Mock())
+    waits: list[float] = []
+
+    with pytest.raises(uploader.UploadRetryExhaustedError) as raised:
+        uploader.upload_video(
+            video,
+            VideoMetadata("clip.mp4", "T", "D"),
+            retry_policy=uploader.RetryPolicy(max_attempts=2, initial_delay=0, sleep=waits.append),
+        )
+
+    assert request.next_chunk.call_count == 2
+    assert raised.value.http_status == status
+    expected_reason = reason if reason in uploader._SAFE_API_ERRORS else "unrecognized_api_reason"
+    assert raised.value.api_reason == expected_reason
+    assert raised.value.api_message == uploader._SAFE_API_ERRORS.get(
+        reason, "The YouTube API rejected the upload request."
+    )
+    assert session_uri not in str(raised.value)
+    assert "sensitive token" not in str(raised.value)
+    assert waits == [0]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_reason", "expected_message"),
+    [
+        (
+            {"error": {"code": 400, "errors": [{"reason": "invalidCategoryId"}]}},
+            "invalidCategoryId",
+            "The selected YouTube category is invalid.",
+        ),
+        (
+            {"error": {"details": [{"reason": "invalidTags"}]}},
+            "invalidTags",
+            "One or more video tags were rejected.",
+        ),
+        (
+            {"error": {"errors": [{"reason": "unexpectedPart"}]}},
+            "unexpectedPart",
+            "The YouTube API request contains an unexpected part value.",
+        ),
+        (
+            {"error": {"errors": [{"reason": "unknownPart"}]}},
+            "unknownPart",
+            "The YouTube API request contains an unknown part value.",
+        ),
+        (
+            {"error": {"errors": [{"reason": "private_unknown_code"}]}},
+            "unrecognized_api_reason",
+            "The YouTube API rejected the upload request.",
+        ),
+        (
+            {"error": {"message": "sensitive response text"}},
+            None,
+            "The YouTube API rejected the upload request.",
+        ),
+    ],
+)
+def test_safe_http_diagnostics_support_structured_formats_without_leaking_payload(
+    payload: dict[str, object], expected_reason: str | None, expected_message: str
+) -> None:
+    payload["error"]["message"] = "Bearer private-token https://upload.example/private-session"  # type: ignore[index]
+    error = HttpError(Mock(status=400), json.dumps(payload).encode())
+
+    status, reason, message = uploader._safe_http_diagnostics(error)
+
+    assert status == 400
+    assert reason == expected_reason
+    assert message == expected_message
+    assert "private-token" not in message
+    assert "upload.example" not in message
+    assert "sensitive response text" not in message
+
+
 def test_upload_retries_network_interruption_on_existing_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

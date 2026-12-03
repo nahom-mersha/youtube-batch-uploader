@@ -8,7 +8,7 @@ from typing import Callable, Sequence
 
 from .batch import BatchError, BatchUploadResult, PreparedBatch, prepare_batch, preview_batch, upload_batch
 from .auth import OAuthAuthenticationError
-from .uploader import VideoUploadError
+from .uploader import UploadRetryExhaustedError, VideoUploadError, VideoUploadFailedError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,7 +42,19 @@ def _show_upload_result(result: BatchUploadResult, output_func: Callable[[str], 
         # resumable session URI). Keep the CLI summary safe; the original
         # exception remains available on FailedUpload for trusted diagnostics.
         error_type = type(failure.error).__name__
-        output_func(f"Failed {failure.filename}: upload failed ({error_type}).")
+        diagnostics = failure.error
+        if isinstance(diagnostics, (VideoUploadFailedError, UploadRetryExhaustedError)):
+            fields = []
+            if diagnostics.http_status is not None:
+                fields.append(f"HTTP {diagnostics.http_status}")
+            if diagnostics.api_reason:
+                fields.append(f"reason {diagnostics.api_reason}")
+            if diagnostics.api_message:
+                fields.append(diagnostics.api_message)
+            suffix = ": " + "; ".join(fields) if fields else ""
+        else:
+            suffix = ""
+        output_func(f"Failed {failure.filename}: upload failed ({error_type}){suffix}.")
     for skipped in result.skipped:
         detail = f" ({skipped.youtube_video_id})" if skipped.youtube_video_id else ""
         output_func(f"Skipped {skipped.filename}: {skipped.reason}{detail}")
@@ -90,6 +102,17 @@ def main(
         output_func("Error: Google authorization is unavailable. Check OAuth setup and authorize again if needed.")
         return 2
     except VideoUploadError as error:
-        output_func(f"Upload could not be completed safely: {error}")
+        output = f"Upload could not be completed safely: {error}"
+        if isinstance(error, UploadRetryExhaustedError):
+            fields = []
+            if error.http_status is not None:
+                fields.append(f"HTTP {error.http_status}")
+            if error.api_reason:
+                fields.append(f"reason {error.api_reason}")
+            if error.api_message:
+                fields.append(error.api_message)
+            if fields:
+                output += " (" + "; ".join(fields) + ")"
+        output_func(output)
         return 1
     return _show_upload_result(result, output_func)

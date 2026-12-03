@@ -38,6 +38,13 @@ class VideoFileError(VideoUploadError):
 class VideoUploadFailedError(VideoUploadError):
     """Raised when the YouTube API upload fails or returns no video ID."""
 
+    def __init__(self, message: str, *, http_status: int | None = None,
+                 api_reason: str | None = None, api_message: str | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.api_reason = api_reason
+        self.api_message = api_message
+
 
 class ResumableUploadInterruptedError(VideoUploadError):
     """Raised when an established resumable session is interrupted."""
@@ -53,6 +60,19 @@ class UploadSessionPersistenceError(RuntimeError):
 
 class UploadRetryExhaustedError(ResumableUploadInterruptedError):
     """Raised when temporary failures persist for all bounded attempts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        api_reason: str | None = None,
+        api_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.api_reason = api_reason
+        self.api_message = api_message
 
 
 @dataclass(frozen=True)
@@ -91,17 +111,64 @@ class RetryPolicy:
         return min(self.max_delay, self.initial_delay * (2 ** max(0, attempt - 1)))
 
 
-def _http_error_reason(error: HttpError) -> str | None:
+def _http_error_reasons(error: HttpError) -> list[str]:
+    """Extract structured reason codes without retaining response messages."""
     try:
         payload = json.loads(error.content.decode("utf-8"))
         details = payload.get("error", {}) if isinstance(payload, dict) else {}
-        errors = details.get("errors", []) if isinstance(details, dict) else []
-        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-            reason = errors[0].get("reason")
-            return reason if isinstance(reason, str) else None
+        if not isinstance(details, dict):
+            return []
+        entries = []
+        for key in ("errors", "details"):
+            values = details.get(key)
+            if isinstance(values, list):
+                entries.extend(item for item in values if isinstance(item, dict))
+        reasons = [item["reason"] for item in entries if isinstance(item.get("reason"), str)]
+        return reasons[:8]
     except (UnicodeDecodeError, ValueError, AttributeError):
-        pass
-    return None
+        return []
+
+
+def _http_error_reason(error: HttpError) -> str | None:
+    reasons = _http_error_reasons(error)
+    return reasons[0] if reasons else None
+
+
+_SAFE_API_ERRORS = {
+    "quotaExceeded": "YouTube API quota was exceeded.",
+    "dailyLimitExceeded": "YouTube API daily quota was exceeded.",
+    "rateLimitExceeded": "YouTube API rate limit was reached.",
+    "userRateLimitExceeded": "YouTube API rate limit was reached.",
+    "forbidden": "The YouTube API denied this request.",
+    "youtubeSignupRequired": "The authenticated account does not have a YouTube channel.",
+    "invalidVideoMetadata": "The video metadata was rejected.",
+    "invalidParameter": "The YouTube API rejected a request parameter.",
+    "incompatibleParameters": "The YouTube API request contains incompatible parameters.",
+    "unexpectedPart": "The YouTube API request contains an unexpected part value.",
+    "unknownPart": "The YouTube API request contains an unknown part value.",
+    "defaultLanguageNotSet": "Localized video details require a default language.",
+    "invalidCategoryId": "The selected YouTube category is invalid.",
+    "invalidDescription": "The video description was rejected.",
+    "invalidFilename": "The video filename was rejected by the upload endpoint.",
+    "invalidPublishAt": "The scheduled publication time was rejected.",
+    "invalidRecordingDetails": "The video recording details were rejected.",
+    "invalidTags": "One or more video tags were rejected.",
+    "invalidTitle": "The video title was rejected.",
+    "invalidVideoGameRating": "The video game rating was rejected.",
+    "mediaBodyRequired": "The upload request did not include video media.",
+    "uploadLimitExceeded": "The channel's YouTube upload limit was reached.",
+}
+
+
+def _safe_http_diagnostics(error: HttpError) -> tuple[int | None, str | None, str]:
+    status = getattr(error.resp, "status", None)
+    if not isinstance(status, int):
+        status = None
+    reasons = _http_error_reasons(error)
+    recognized_reason = next((reason for reason in reasons if reason in _SAFE_API_ERRORS), None)
+    reason = recognized_reason or ("unrecognized_api_reason" if reasons else None)
+    message = _SAFE_API_ERRORS.get(reason, "The YouTube API rejected the upload request.")
+    return status, reason, message[:160]
 
 
 def _is_retryable_error(error: Exception) -> bool:
@@ -109,10 +176,10 @@ def _is_retryable_error(error: Exception) -> bool:
         status = getattr(error.resp, "status", None)
         if status in {429, 500, 502, 503, 504}:
             return True
-        return status == 403 and _http_error_reason(error) in {
+        return status == 403 and any(reason in {
             "userRateLimitExceeded",
             "rateLimitExceeded",
-        }
+        } for reason in _http_error_reasons(error))
     if isinstance(error, (ConnectionError, TimeoutError, socket.timeout, ssl.SSLError, httplib2.HttpLib2Error)):
         return True
     if isinstance(error, OSError):
@@ -149,7 +216,11 @@ def _next_chunk_with_retries(
                 ) from None
             retryable = _is_retryable_error(error)
             if not retryable:
-                raise VideoUploadFailedError("YouTube upload request was rejected.") from None
+                status, reason, message = _safe_http_diagnostics(error)
+                raise VideoUploadFailedError(
+                    "YouTube upload request was rejected.", http_status=status,
+                    api_reason=reason, api_message=message,
+                ) from None
             if not isinstance(request.resumable_uri, str) or not request.resumable_uri:
                 raise VideoUploadFailedError("YouTube upload failed.") from None
             # HttpRequest marks transport failures itself, but HTTP responses
@@ -158,8 +229,12 @@ def _next_chunk_with_retries(
             # existing session for its acknowledged range before sending data.
             request._in_error_state = True
             if attempt == retry_policy.max_attempts:
+                status, reason, message = _safe_http_diagnostics(error)
                 raise UploadRetryExhaustedError(
-                    "Temporary YouTube upload failures persisted; the saved session remains recoverable."
+                    "Temporary YouTube upload failures persisted; the saved session remains recoverable.",
+                    http_status=status,
+                    api_reason=reason,
+                    api_message=message,
                 ) from None
             retry_policy.sleep(retry_policy.delay_for(attempt))
         except Exception as error:

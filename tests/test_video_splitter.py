@@ -75,13 +75,17 @@ def test_ffmpeg_duration_fallback_is_parsed(monkeypatch: pytest.MonkeyPatch, tmp
     assert splitter._duration_from_ffmpeg("ffmpeg", tmp_path / "video.mp4") == 62.5
 
 
-def test_ffmpeg_command_uses_individual_timestamps_and_no_overwrite(tmp_path: Path) -> None:
+def test_ffmpeg_command_preserves_source_resolution_and_uses_quality_default(tmp_path: Path) -> None:
     command = splitter._build_ffmpeg_command(
-        "ffmpeg", tmp_path / "input.mp4", splitter.Segment(1, 5, 2.5), tmp_path / "clip_002.mp4"
+        "ffmpeg", tmp_path / "input.mp4", splitter.Segment(1, 5, 5), tmp_path / "clip_002.mp4"
     )
     assert "-n" in command
     assert command[command.index("-ss") + 1] == "5"
-    assert command[command.index("-t") + 1] == "2.5"
+    assert command[command.index("-t") + 1] == "5"
+    assert command[command.index("-c:v") + 1] == "libx264"
+    assert command[command.index("-crf") + 1] == "18"
+    assert "-vf" not in command
+    assert "-filter:v" not in command
     assert "-f" not in command  # The segment muxer is deliberately not used.
 
 

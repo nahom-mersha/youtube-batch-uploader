@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterable
 
 DEFAULT_DURATION_SECONDS = 5.0
+DEFAULT_H264_CRF = 18
 
 
 class VideoSplitterError(Exception):
@@ -211,7 +212,7 @@ def _build_ffmpeg_command(ffmpeg: str, input_path: Path, segment: Segment, desti
         "-preset",
         "medium",
         "-crf",
-        "20",
+        str(DEFAULT_H264_CRF),
         "-c:a",
         "aac",
         "-b:a",
